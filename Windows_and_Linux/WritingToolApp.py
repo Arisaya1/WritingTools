@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 
+import capture_diagnostics
 import darkdetect
 import pyperclip
 import ui.AboutWindow
@@ -584,6 +585,13 @@ class WritingToolApp(QtWidgets.QApplication):
         except Exception as e:
             logging.error(f'Error showing popup window: {e}', exc_info=True)
 
+    # How long the capture thread polls for the copied text, and how long the
+    # worker waits for the capture thread. Classic Outlook (Word editor, add-ins,
+    # large threads) can take well over a second to answer Ctrl+C, so these are
+    # deliberately generous; they only matter when the copy is slow or failed.
+    CAPTURE_DEADLINE_S = 4.0
+    CAPTURE_WAIT_S = CAPTURE_DEADLINE_S + 1.0
+
     def _fire_ctrl_c_and_capture_async(self, holder):
         """
         Inject Ctrl+C now (must happen while focus is still on the user's
@@ -596,16 +604,34 @@ class WritingToolApp(QtWidgets.QApplication):
         timeout is generous; an empty result after timeout means the user
         pressed the hotkey without actually selecting anything, which
         `process_option_thread` reports as a normal error.
+
+        Every capture writes a `[capture]` log line (see capture_diagnostics)
+        so a failure on a real machine can be diagnosed from the log file.
         """
+        started = time.time()
         try:
             clipboard_backup = pyperclip.paste()
-        except Exception:
+            backup_ok = True
+        except Exception as e:
+            logging.warning(f'Could not back up clipboard (busy?): {e}')
             clipboard_backup = ''
+            backup_ok = False
 
-        self.clear_clipboard()
+        # If the clear fails (clipboard held open by another process), the old
+        # contents are still there and would be mistaken for the selection.
+        clear_ok = self.clear_clipboard() is not False
+        seq_before = capture_diagnostics.log_before_injection()
 
         kbrd = pykeyboard.Controller()
         try:
+            # The user's hotkey modifiers may still be physically held. Ctrl is
+            # wanted; Shift/Alt/Win are not — they would turn the chord into
+            # Ctrl+Shift+C (Copy Formatting in Outlook/Word) or Ctrl+Alt+C
+            # (inserts ©, replacing the selection). Release them first.
+            for name in ('shift', 'alt', 'cmd'):
+                key = getattr(pykeyboard.Key, name, None)
+                if key is not None:
+                    kbrd.release(key)
             kbrd.press(pykeyboard.Key.ctrl.value)
             kbrd.press('c')
             kbrd.release('c')
@@ -613,29 +639,55 @@ class WritingToolApp(QtWidgets.QApplication):
         except Exception as e:
             logging.error(f'Error simulating Ctrl+C: {e}')
 
+        deadline_s = self.CAPTURE_DEADLINE_S
+
         def _poll_clipboard():
             # Lock so concurrent hotkey presses don't trample each other's
             # in-flight captures.
             with self._capture_lock:
                 text = ''
+                # Text we know to be stale when the clear failed: the backup,
+                # or, if even that couldn't be read, the first value we see.
+                stale = clipboard_backup if backup_ok else None
                 try:
-                    deadline = time.time() + 2.0
+                    deadline = time.time() + deadline_s
                     while time.time() < deadline:
                         try:
                             text = pyperclip.paste() or ''
                         except Exception as e:
-                            logging.error(f'Error reading clipboard during poll: {e}')
-                            text = ''
-                        if text:
+                            logging.debug(f'Clipboard busy during poll: {e}')
+                            time.sleep(0.05)
+                            continue
+                        if text and clear_ok:
                             break
+                        if text and not clear_ok:
+                            # The old clipboard was never cleared, so non-empty
+                            # text proves nothing. Accept it only if it differs
+                            # from the stale contents, or Windows says the
+                            # clipboard was written since the injection.
+                            seq_now = capture_diagnostics.clipboard_sequence_number()
+                            if seq_before is not None and seq_now is not None and seq_now != seq_before:
+                                break
+                            if stale is None:
+                                stale = text
+                            elif text != stale:
+                                break
                         time.sleep(0.05)
                     holder.text = text
                     logging.debug(f'Captured selected text (len={len(text)})')
-                finally:
                     try:
-                        pyperclip.copy(clipboard_backup)
+                        capture_diagnostics.log_after_capture(
+                            seq_before, len(text), time.time() - started, clear_ok)
                     except Exception as e:
-                        logging.error(f'Error restoring clipboard: {e}')
+                        logging.debug(f'capture diagnostics failed: {e}')
+                finally:
+                    # Restoring a backup we never managed to read would just
+                    # wipe the clipboard, so only restore a real one.
+                    if backup_ok:
+                        try:
+                            pyperclip.copy(clipboard_backup)
+                        except Exception as e:
+                            logging.error(f'Error restoring clipboard: {e}')
                     holder.ready.set()
 
         threading.Thread(target=_poll_clipboard, daemon=True).start()
@@ -643,12 +695,14 @@ class WritingToolApp(QtWidgets.QApplication):
     @staticmethod
     def clear_clipboard():
         """
-        Clear the system clipboard.
+        Clear the system clipboard. Returns False if it could not be cleared.
         """
         try:
             pyperclip.copy('')
+            return True
         except Exception as e:
             logging.error(f'Error clearing clipboard: {e}')
+            return False
 
     def process_option(self, option, custom_change=None):
         """
@@ -696,11 +750,11 @@ class WritingToolApp(QtWidgets.QApplication):
         logging.debug(f'Starting processing thread for option: {option}')
 
         # Typically near-instant since the user took time to read the popup
-        # and click. The 3s ceiling is a safety net for genuinely sluggish
-        # systems; if the 2s polling deadline in the capture thread tripped
+        # and click. The ceiling is a safety net for genuinely sluggish
+        # systems; if the polling deadline in the capture thread tripped
         # first, the event is already set and this returns immediately.
         holder = self.current_text_holder
-        if holder is None or not holder.ready.wait(timeout=3.0):
+        if holder is None or not holder.ready.wait(timeout=self.CAPTURE_WAIT_S):
             logging.warning('Timed out waiting for selected text capture')
         selected_text = (holder.text if holder else '') or ''
 
@@ -709,7 +763,7 @@ class WritingToolApp(QtWidgets.QApplication):
             # popup show became instant — we no longer have a way to detect
             # "user wants to chat" vs "capture failed", so we pick the safer
             # interpretation and surface the error.
-            self.show_message_signal.emit('Error', 'Please select text to use this option.')
+            self.show_message_signal.emit('Error', capture_diagnostics.empty_selection_message())
             return
 
         if self.options[option]['open_in_window']:
