@@ -11,5 +11,3 @@ Windows_and_Linux/config.json
 # Xcode user-specific data
 **/xcuserdata/
 **/project.xcworkspace/xcuserdata/
-# Runtime log
-Windows_and_Linux/writingtools.log*
