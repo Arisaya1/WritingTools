@@ -122,6 +122,10 @@ class FakeKeyboard:
                 self.value = value
 
         ctrl = _Mod("ctrl")
+        # pynput accepts Key members directly in press()/release().
+        shift = "shift"
+        alt = "alt"
+        cmd = "cmd"
 
     Key = _Key
 

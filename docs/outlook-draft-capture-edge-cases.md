@@ -50,6 +50,46 @@ W1 (no selection) and W7 (copy blocked by policy) apply on macOS as well. W5 doe
 not: macOS also captures images, so an image-only selection isn't an empty read
 there (but see M1 for images inside rich text). W6 is Windows-only.
 
+## Status after "Outlook capture: diagnostics + fixes"
+
+| # | Status |
+|---|---|
+| W2 | **Fixed:** Shift/Alt/Win are released before Ctrl+C is injected. |
+| W3 | **Fixed:** if the clear fails, text equal to the old clipboard isn't accepted early; on Windows a changed clipboard sequence number is taken as proof of a fresh copy. The clipboard is no longer wiped when the backup can't be read. |
+| W4 | **Mitigated:** deadline raised from 2 s to 4 s (worker waits 5 s). The late-copy clobber is still open. |
+| W1/W5/W6/W7 | **Better message:** the error now says the app may not have let us copy, and points to the log file. |
+| all | **Diagnosable:** the Windows build now writes `WritingTools.log` (next to config.json, else %TEMP%). Each capture logs a `[capture]` line pair: target exe/window class/focused control class, elevation of both sides, keys held, clipboard sequence number before/after, clipboard owner and format names, time taken. Never the text. |
+
+## Diagnosing classic Outlook on a real machine
+
+The reported symptom: classic Outlook on Windows 11, default `ctrl+space`
+hotkey, text clearly selected in an email, yet "Please select text to use this
+option." Elsewhere it works. Steps:
+
+1. **Run this branch from source** (`cd Windows_and_Linux`, `pip install -r requirements.txt`,
+   `python main.py`) or build it. Reproduce in Outlook once in a **received
+   email (reading pane)**, once in a **reply/new draft**, and once in a
+   **popped-out** compose window.
+2. **Open `WritingTools.log`** and find the `[capture]` lines for the failing
+   attempt. How to read them:
+   - `target=` `exe` isn't `OUTLOOK.EXE` → the Ctrl+C went to the wrong
+     window (focus race with the popup?).
+   - `elevated=None`/`True` for Outlook with `self_elevated=False` → UIPI (W6).
+     Check whether Outlook runs as administrator.
+   - `clipboard_seq` unchanged (`changed=False`) → Outlook never handled the
+     copy at all (dropped keystroke, policy, IRM).
+   - changed, but `text_len=0` → look at `formats=`: if there's no
+     `CF_UNICODETEXT`, Outlook put only rich/image data there.
+   - `text_len>0` but still the error → a bug in our worker; report it.
+   - `elapsed` near 4 s → Outlook is just slow (W4).
+3. **Run the probe** with Outlook open:
+   `python tools\capture_probe.py` (5 s countdown per copy method: same as
+   app / slow with 30 ms gaps / WM_COPY), then `python tools\capture_probe.py --hotkey`
+   (press Ctrl+Space in Outlook like the real app). If `slow` works where `app`
+   doesn't, the fix is a delay between injected keys. If only `--hotkey`
+   fails, the held Ctrl/Space keys are interfering.
+4. Paste the log lines and probe output into the PR.
+
 ## Suggested follow-ups (not in this PR)
 
 - **W2:** before injecting Ctrl+C, wait until the hotkey's Shift/Alt/Win keys are
@@ -81,6 +121,6 @@ there (but see M1 for images inside rich text). W6 is Windows-only.
 ```
 cd Windows_and_Linux
 pip install pytest
-python -m pytest tests            # 3 pass, 5 xfail (known bugs)
+python -m pytest tests            # 9 pass, 2 xfail (known bugs)
 python -m pytest tests --runxfail # shows each bug's failing assertion
 ```

@@ -52,6 +52,7 @@ def run_capture(app_module, monkeypatch, *, held=frozenset({"ctrl"}),
     app = SimpleNamespace(
         _capture_lock=threading.Lock(),
         clear_clipboard=app_module.WritingToolApp.clear_clipboard,
+        CAPTURE_DEADLINE_S=app_module.WritingToolApp.CAPTURE_DEADLINE_S,
     )
     app_module.WritingToolApp._fire_ctrl_c_and_capture_async(app, holder)
     assert holder.ready.wait(5), "capture thread never finished"
@@ -71,25 +72,15 @@ def test_control_default_hotkey_reads_selection(app_module, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 1. Held hotkey modifiers corrupt the injected chord
-#    The app presses Ctrl+C but never releases Shift/Alt from the user's own
-#    hotkey, so a hotkey such as ctrl+shift+j injects Ctrl+Shift+C.
+# 1. Held hotkey modifiers must not corrupt the injected chord (FIXED)
+#    The user's Shift/Alt from e.g. ctrl+shift+j are still held when Ctrl+C is
+#    injected. Without releasing them Outlook/Word would get Ctrl+Shift+C (Copy
+#    Formatting) or Ctrl+Alt+C (inserts ©). The capture now releases them first.
 # --------------------------------------------------------------------------
 @pytest.mark.parametrize("hotkey,held", [
-    pytest.param(
-        "ctrl+shift+j", frozenset({"ctrl", "shift"}),
-        marks=pytest.mark.xfail(
-            strict=True, raises=AssertionError,
-            reason="Ctrl+Shift+C is Copy Formatting in Word-engine editors: "
-                   "nothing reaches the clipboard, so the selection reads as empty"),
-        id="shift-in-hotkey"),
-    pytest.param(
-        "ctrl+alt+j", frozenset({"ctrl", "alt"}),
-        marks=pytest.mark.xfail(
-            strict=True, raises=AssertionError,
-            reason="Ctrl+Alt+C inserts the copyright sign in Word-engine editors: "
-                   "selection reads as empty AND the draft text is overwritten"),
-        id="alt-in-hotkey"),
+    pytest.param("ctrl+shift+j", frozenset({"ctrl", "shift"}), id="shift-in-hotkey"),
+    pytest.param("ctrl+alt+j", frozenset({"ctrl", "alt"}), id="alt-in-hotkey"),
+    pytest.param("ctrl+alt+shift+j", frozenset({"ctrl", "alt", "shift"}), id="both"),
 ])
 def test_hotkey_modifiers_must_not_change_the_copy_chord(
         app_module, monkeypatch, hotkey, held):
@@ -104,29 +95,43 @@ def test_hotkey_modifiers_must_not_change_the_copy_chord(
 
 
 # --------------------------------------------------------------------------
-# 2. Clipboard can't be cleared -> the *previous* clipboard is returned as if
-#    it were the selection (wrong text, not just missing text)
+# 2. Clipboard can't be cleared -> the *previous* clipboard must not be
+#    returned as if it were the selection (FIXED: text equal to the backup is
+#    not accepted early when the clear failed)
 # --------------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="clear_clipboard() swallows the failure and the poll loop accepts "
-           "any non-empty text, so stale clipboard content wins the race "
-           "against the real copy")
 def test_locked_clipboard_must_not_return_stale_text(app_module, monkeypatch):
     # Clipboard is held by another process for the first 0.3 s (long enough
     # for clear_clipboard to fail, short enough for the later reads to work);
     # the editor's copy lands at 0.5 s.
     r = run_capture(app_module, monkeypatch, locked_until=0.3, latency=0.5)
 
-    assert r.holder.text == SELECTION  # actual: ORIGINAL_CLIPBOARD
+    assert r.holder.text == SELECTION
+
+
+def test_locked_clipboard_selection_equal_to_old_clipboard_still_read(
+        app_module, monkeypatch):
+    """If the selection is identical to what was already on the clipboard, the
+    stale-text guard only delays the read until the deadline; it still wins."""
+    r = run_capture(app_module, monkeypatch, locked_until=0.3, latency=0.5,
+                    selection=ORIGINAL_CLIPBOARD)
+
+    assert r.holder.text == ORIGINAL_CLIPBOARD
 
 
 # --------------------------------------------------------------------------
-# 3. Slow editor: Ctrl+C is honoured, but after the 2 s poll deadline
+# 3. Slow editor: Ctrl+C is honoured, but late
 # --------------------------------------------------------------------------
-def test_documents_copy_slower_than_deadline_reads_as_empty(app_module, monkeypatch):
-    """Documents current behaviour: a busy Outlook (>2 s) means 'no selection'."""
+def test_slow_copy_within_deadline_is_read(app_module, monkeypatch):
+    """A busy Outlook taking 2.5 s used to read as empty (old 2 s deadline)."""
     r = run_capture(app_module, monkeypatch, latency=2.5)
+
+    assert r.holder.text == SELECTION
+
+
+def test_documents_copy_slower_than_deadline_reads_as_empty(app_module, monkeypatch):
+    """Documents current behaviour: past the deadline means 'no selection'."""
+    r = run_capture(app_module, monkeypatch,
+                    latency=app_module.WritingToolApp.CAPTURE_DEADLINE_S + 0.5)
 
     assert r.holder.text == ""
 
@@ -137,7 +142,8 @@ def test_documents_copy_slower_than_deadline_reads_as_empty(app_module, monkeypa
            "clipboard *after* the user's clipboard was restored, silently "
            "replacing it with the selected text")
 def test_late_copy_must_not_clobber_restored_clipboard(app_module, monkeypatch):
-    r = run_capture(app_module, monkeypatch, latency=2.5)
+    r = run_capture(app_module, monkeypatch,
+                    latency=app_module.WritingToolApp.CAPTURE_DEADLINE_S + 0.5)
     r.clock.advance(1.0)  # let the slow editor finish its copy
 
     assert r.clipboard.formats == {"text": ORIGINAL_CLIPBOARD}
@@ -161,10 +167,15 @@ def test_documents_image_only_selection_shows_generic_error(app_module, monkeypa
         current_text_holder=r.holder,
         show_message_signal=SimpleNamespace(emit=lambda *a: emitted.append(a)),
         options={"Proofread": {"open_in_window": False}},
+        CAPTURE_WAIT_S=app_module.WritingToolApp.CAPTURE_WAIT_S,
     )
     app_module.WritingToolApp.process_option_thread(app, "Proofread")
 
-    assert emitted == [("Error", "Please select text to use this option.")]
+    assert len(emitted) == 1
+    title, message = emitted[0]
+    assert title == "Error"
+    assert message.startswith("Please select text to use this option.")
+    assert "could not copy it" in message
 
 
 # --------------------------------------------------------------------------
